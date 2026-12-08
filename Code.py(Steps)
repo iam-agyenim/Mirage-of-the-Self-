@@ -1,0 +1,178 @@
+# MIRAGE OF THE SELF - Board 1: THE STEPS
+# 5 footstep lights with PIEZOS: Feather RP2040 Prop-Maker
+#
+# Every step: piezo red -> its pin, piezo black -> GND, 1M ohm between pin and GND
+#             strip 5V -> USB, strip DIN -> 330 ohm -> its pin, strip GND -> GND
+#   Step 1: piezo A0,  strip 5
+#   Step 2: piezo A1,  strip 6
+#   Step 3: piezo A2,  strip 9
+#   Step 4: piezo A3,  strip 10
+#   Step 5: piezo 24,  strip 11   (24 is not an analog pin - reads on/off)
+#
+# Each strip shows a moving rainbow. A footstep on ITS piezo makes that
+# light STOP. It comes back on after OFF_SECONDS. The steps work separately.
+# The small red LED on the board flashes on every detected step.
+
+import time
+import board
+import analogio
+import digitalio
+import keypad
+import neopixel
+from rainbowio import colorwheel
+
+# ---------------- SETTINGS ----------------
+BRIGHTNESS = 0.35             # brighter (lower it if the board resets/flickers)
+OFF_SECONDS = 3               # how long a light stays off after a step
+RAINBOW_SPEED = 3
+BLANK_SECONDS = 0.5           # ignore the piezos this long after a light changes
+
+STEPS = [
+    # piezo pin, strip pin, LEDs, trigger level
+    (board.A0,   board.D5,  30,   1500),   # step 1
+    (board.A1,   board.D6,  30,   1500),   # step 2
+    (board.A2,   board.D9,  30,   1500),   # step 3
+    (board.A3,   board.D10, 30,   1500),   # step 4
+    (board.D24,  board.D11, 30,   2500),   # step 5 (digital pin: on/off only)
+]
+# Trigger level: jump bigger than this = footstep.
+# Raise it if that light turns off by itself, lower it if steps are missed.
+# ------------------------------------------
+
+
+def rgb(c):
+    return (c >> 16) & 255, (c >> 8) & 255, c & 255
+
+
+class DigitalPiezo:
+    """For a piezo on a non-analog pin (like 24).
+    keypad watches the pin in the BACKGROUND every millisecond, so even a
+    very short pulse is caught while the strips are being updated."""
+    def __init__(self, pin):
+        self.keys = keypad.Keys((pin,), value_when_pressed=True, pull=False,
+                                interval=0.001)
+        self.event = keypad.Event()
+
+    @property
+    def value(self):
+        hit = False
+        while self.keys.events.get_into(self.event):
+            if self.event.pressed:
+                hit = True
+        return 65535 if hit else 0
+
+
+class PiezoStep:
+    def __init__(self, number, piezo_pin, strip_pin, num_pixels, trigger):
+        self.number = number
+        try:
+            self.piezo = analogio.AnalogIn(piezo_pin)
+        except ValueError:
+            # Not an analog pin (e.g. D24): read it as on/off instead
+            self.piezo = DigitalPiezo(piezo_pin)
+        self.pixels = neopixel.NeoPixel(strip_pin, num_pixels,
+                                        brightness=BRIGHTNESS, auto_write=False)
+        self.n = num_pixels
+        self.trigger = trigger
+        self.baseline = 0
+        self.level = 1.0
+        self.last_hit = -100.0
+        self.peak = 0
+        self.offset = number * 50     # different rainbow start for each step
+
+    def read(self):
+        if isinstance(self.piezo, DigitalPiezo):
+            return self.piezo.value
+        t = 0
+        for _ in range(4):
+            t += self.piezo.value
+        return t / 4
+
+    def calibrate(self):
+        total = 0
+        for _ in range(100):
+            total += self.read()
+            time.sleep(0.005)
+        self.baseline = total / 100
+
+    def check(self, now, blanked):
+        v = self.read()
+        jump = abs(v - self.baseline)
+        self.peak = max(self.peak, jump)
+        if blanked:
+            # lights are changing -> their power spike is not a footstep
+            self.baseline = self.baseline * 0.9 + v * 0.1
+            return
+        if jump > self.trigger:
+            if now - self.last_hit > 0.3:
+                print(">>> FOOTSTEP on step {}! (jump {}) - light OFF".format(
+                    self.number, int(jump)))
+            self.last_hit = now
+        else:
+            self.baseline = self.baseline * 0.99 + v * 0.01   # follow drift
+
+    def stepped(self, now):
+        return (now - self.last_hit) < OFF_SECONDS
+
+    def draw(self, now):
+        before = self.level
+        if self.stepped(now):
+            self.level = max(0.0, self.level - 0.15)
+        else:
+            self.level = min(1.0, self.level + 0.05)
+        changing = self.level != before
+        for i in range(self.n):
+            r, g, b = rgb(colorwheel((i * 256 // self.n + self.offset) & 255))
+            self.pixels[i] = (int(r * self.level), int(g * self.level),
+                              int(b * self.level))
+        self.pixels.show()
+        self.offset = (self.offset + RAINBOW_SPEED) & 255
+        return changing
+
+
+try:
+    board_led = digitalio.DigitalInOut(board.LED)
+    board_led.direction = digitalio.Direction.OUTPUT
+except Exception:
+    board_led = None
+
+steps = [PiezoStep(i + 1, *cfg) for i, cfg in enumerate(STEPS)]
+
+print("Measuring resting levels (strips on)...")
+end = time.monotonic() + 1.0
+while time.monotonic() < end:            # light the strips first
+    for st in steps:
+        st.draw(end)
+    time.sleep(0.02)
+for st in steps:
+    st.calibrate()
+    print("Step {} baseline: {}".format(st.number, int(st.baseline)))
+print(len(steps), "piezo footstep lights ready!")
+
+last_draw = 0
+last_print = 0
+last_change = time.monotonic()
+
+while True:
+    now = time.monotonic()
+
+    blanked = (now - last_change) < BLANK_SECONDS
+    for st in steps:
+        st.check(now, blanked)
+
+    if board_led:
+        board_led.value = any((now - st.last_hit) < 0.5 for st in steps)
+
+    if now - last_draw > 0.02:
+        last_draw = now
+        for st in steps:
+            if st.draw(now):
+                last_change = now
+
+    if now - last_print > 0.5:
+        last_print = now
+        print(" | ".join("S{}: {:5d} {}".format(
+            st.number, int(st.peak), "OFF" if st.stepped(now) else "ON")
+            for st in steps))
+        for st in steps:
+            st.peak = 0
